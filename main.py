@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Revision: rebalance cadence re-checked before submission.
 """Solana hourly bars: 12h momentum, top 3, 48h trend filter.
 
 Records hourly closes, ranks symbols by 12-bar return, and
