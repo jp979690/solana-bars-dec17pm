@@ -1,121 +1,143 @@
 #!/usr/bin/env python3
-# Revision: rebalance cadence re-checked before submission.
-"""Solana hourly bars: 12h momentum, top 3, 48h trend filter.
+# Revision: rewritten with a cleaner ranking pass.
+"""Hourly Solana bars, afternoon edition.
 
-Records hourly closes, ranks symbols by 12-bar return, and
-holds only the top 3 whose 48-bar trend is also positive,
-equally weighted within the caps. Rebalances every 8 bars:
-sell dropouts first, buy replacements on the next bar (sell
-proceeds cannot fund a same-reply buy). Holds cash when
-nothing qualifies. Deterministic: no clock, no randomness.
+Idea in one breath: follow strength that has lasted. A symbol
+only earns a place when its last twelve hours gained ground
+and its last forty-eight agree, and even then the bot prefers
+the calm climbers over the jumpy ones. Three names at most,
+equal weight, reviewed every eight bars. Cash is a position
+too: when nothing qualifies, the bot simply sits out.
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "vendor"))
 import makefun_bars  # noqa: E402
 
-# Strategy parameters: 12h momentum confirmed by 48h trend.
-LOOKBACK = 12
-TREND = 48
-REBALANCE_EVERY = 8
-TOP_N = 3
-SLIPPAGE_BPS = 300
-history = {}
-targets = []
-buy_pending = False
+FAST = 12          # hours of momentum that must be positive
+SLOW = 48          # hours of trend that must agree
+REVIEW = 8         # bars between portfolio reviews
+MAX_NAMES = 3      # concentrated, but never a single bet
+SLIP = 300         # basis points of slippage we will tolerate
+JUMP_LIMIT = 0.15  # one bar moving more than this smells thin
+
+closes_by_symbol = {}
+wanted = []
+owes_buys = False
 
 
-def volatility(closes):
-    """Mean absolute hourly move over the lookback window.
+def hourly_moves(series):
+    """Fractional move of each recent bar, oldest first."""
+    tail = series[-FAST:]
+    return [b / a - 1.0 for a, b in zip(tail, tail[1:]) if a > 0]
 
-    Short-horizon momentum is noisy, so the ranking discounts
-    jumpy series: score is momentum minus half the volatility,
-    favouring steady climbs over single-bar spikes.
-    """
-    window = closes[-LOOKBACK:]
-    if len(window) < 2:
-        return 0.0
-    moves = []
-    for prev, cur in zip(window, window[1:]):
-        if prev > 0:
-            moves.append(abs(cur / prev - 1.0))
+
+def calmness_penalty(series):
+    """Average absolute hourly move; jumpier series score less."""
+    moves = hourly_moves(series)
     if not moves:
         return 0.0
-    return sum(moves) / len(moves)
+    return sum(abs(m) for m in moves) / len(moves)
 
 
-def steady_enough(closes):
-    """Reject series whose latest bar alone moved over 15%.
-
-    A gap that large on an hourly bar usually marks a thin
-    pool; with an 8-bar rebalance the bot would be buying the
-    top of a print that rarely repeats in the forward window.
-    """
-    if len(closes) < 2 or closes[-2] <= 0:
+def last_bar_was_sane(series):
+    """True unless the newest bar leapt by more than the limit."""
+    if len(series) < 2 or series[-2] <= 0:
         return False
-    return abs(closes[-1] / closes[-2] - 1.0) <= 0.15
+    return abs(series[-1] / series[-2] - 1.0) <= JUMP_LIMIT
 
 
-def ranked_symbols():
-    scored = []
-    for symbol, closes in history.items():
-        if len(closes) <= TREND:
-            continue
-        if closes[-1 - LOOKBACK] <= 0 or closes[-1 - TREND] <= 0:
-            continue
-        if not steady_enough(closes):
-            continue
-        change = closes[-1] / closes[-1 - LOOKBACK] - 1.0
-        trend = closes[-1] / closes[-1 - TREND] - 1.0
-        if change <= 0 or trend <= 0:
-            continue
-        score = change + trend / 3 - volatility(closes) / 2
-        if score > 0:
-            scored.append((score, symbol))
-    scored.sort(reverse=True)
-    return [symbol for _score, symbol in scored[:TOP_N]]
+def score_symbol(series):
+    """Momentum plus a third of trend, minus half the jumpiness.
+
+    Returns None for anything that fails a gate: not enough
+    history, a non-positive fast or slow window, or a wild
+    final bar. Only genuinely rising, reasonably calm series
+    come back with a number attached.
+    """
+    if len(series) <= SLOW:
+        return None
+    anchor_fast = series[-1 - FAST]
+    anchor_slow = series[-1 - SLOW]
+    if anchor_fast <= 0 or anchor_slow <= 0:
+        return None
+    if not last_bar_was_sane(series):
+        return None
+    fast_gain = series[-1] / anchor_fast - 1.0
+    slow_gain = series[-1] / anchor_slow - 1.0
+    if fast_gain <= 0 or slow_gain <= 0:
+        return None
+    score = fast_gain + slow_gain / 3.0 - calmness_penalty(series) / 2.0
+    return score if score > 0 else None
 
 
-def buy_orders(state, max_orders):
+def pick_winners():
+    """The best MAX_NAMES symbols right now, strongest first."""
+    ranked = []
+    for symbol, series in closes_by_symbol.items():
+        score = score_symbol(series)
+        if score is not None:
+            ranked.append((score, symbol))
+    ranked.sort(reverse=True)
+    return [symbol for _score, symbol in ranked[:MAX_NAMES]]
+
+
+def spend_cash(state, budget):
+    """Split free cash evenly across the wanted names."""
+    if not wanted or state.cash <= 0:
+        return []
+    each = state.cash // len(wanted)
     orders = []
-    if targets and state.cash > 0:
-        share = state.cash // len(targets)
-        for symbol in targets:
-            if len(orders) >= max_orders:
-                break
-            amount = min(share, state.weight_room(symbol))
-            if amount > 0:
-                orders.append({"side": "buy", "symbol": symbol,
-                               "notional_quote_units": amount,
-                               "max_slippage_bps": SLIPPAGE_BPS})
+    for symbol in wanted:
+        if len(orders) >= budget:
+            break
+        room = state.weight_room(symbol)
+        amount = each if each < room else room
+        if amount > 0:
+            orders.append({
+                "side": "buy",
+                "symbol": symbol,
+                "notional_quote_units": amount,
+                "max_slippage_bps": SLIP,
+            })
     return orders
 
 
 def on_batch(state, batch):
-    global targets, buy_pending
+    """Record bars; on review bars, rotate toward the winners.
+
+    Sells go out first and buys wait for the next bar, because
+    sale proceeds cannot fund a purchase in the same reply.
+    """
+    global wanted, owes_buys
     for bar in batch["bars"]:
-        history.setdefault(bar["symbol"], []).append(int(bar["c"]))
+        closes_by_symbol.setdefault(bar["symbol"], []).append(int(bar["c"]))
     if state.warming_up:
         return []
-    max_orders = state.hello["caps"]["max_orders_per_bar"]
-    if buy_pending:
-        buy_pending = False
-        return buy_orders(state, max_orders)
-    tradable = state.seq - state.warmup_bars
-    if tradable % REBALANCE_EVERY != 0:
+    budget = state.hello["caps"]["max_orders_per_bar"]
+    if owes_buys:
+        owes_buys = False
+        return spend_cash(state, budget)
+    if (state.seq - state.warmup_bars) % REVIEW != 0:
         return []
-    targets = ranked_symbols()
-    orders = []
-    for symbol, holding in sorted(state.positions.items()):
-        if symbol not in targets and holding.qty > 0 and len(orders) < max_orders:
-            orders.append({"side": "sell", "symbol": symbol,
-                           "qty": holding.qty,
-                           "max_slippage_bps": SLIPPAGE_BPS})
-    if orders:
-        buy_pending = True
-        return orders
-    return buy_orders(state, max_orders)
+    wanted = pick_winners()
+    sells = []
+    for symbol in sorted(state.positions):
+        holding = state.positions[symbol]
+        if symbol not in wanted and holding.qty > 0:
+            if len(sells) < budget:
+                sells.append({
+                    "side": "sell",
+                    "symbol": symbol,
+                    "qty": holding.qty,
+                    "max_slippage_bps": SLIP,
+                })
+    if sells:
+        owes_buys = True
+        return sells
+    return spend_cash(state, budget)
 
 
 if __name__ == "__main__":
